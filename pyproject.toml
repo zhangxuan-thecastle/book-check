@@ -1,0 +1,41 @@
+[project]
+name = "book-check"
+version = "0.1.0"
+description = "Add your description here"
+readme = "README.md"
+authors = [
+    { name = "zhangxuan", email = "1976939023@qq.com" }
+]
+requires-python = ">=3.10"
+dependencies = [
+    "anthropic>=0.100.0",
+    "click>=8.3.3",
+    "einops>=0.8.2",
+    "numpy>=2.2.6",
+    "onnxruntime<1.20",
+    "pillow>=12.2.0",
+    "pymupdf>=1.27.2.3",
+    "rapidocr-onnxruntime>=1.4.4",
+    "scikit-image>=0.25.2",
+    "torch>=2.11.0",
+    "torchvision>=0.26.0",
+    "zxing-cpp>=3.0.0",
+]
+
+[project.optional-dependencies]
+ocr = ["paddleocr>=2.0"]
+
+[project.scripts]
+book-rename = "book_check.step1_rename:main"
+book-rename-llm = "book_check.step1_rename_llm:main"
+book-clean = "book_check.step2_clean:main"
+book-fix = "book_check.step3_fix:main"
+
+[build-system]
+requires = ["uv_build>=0.11.6,<0.12.0"]
+build-backend = "uv_build"
+
+[dependency-groups]
+dev = [
+    "pytest>=9.0.3",
+]

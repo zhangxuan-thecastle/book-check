@@ -1,0 +1,18 @@
+# Python-generated files
+__pycache__/
+*.py[oc]
+build/
+dist/
+wheels/
+*.egg-info
+
+# Virtual environments
+.venv
+
+# Test data
+data/
+
+# Unrelated scripts
+src/book_check/增强去黑边.py
+src/book_check/step1_rename.py
+src/book_check/step2_clean.py
