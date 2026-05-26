@@ -38,8 +38,8 @@ logger = logging.getLogger(__name__)
 # ── 代理 / API 配置 ───────────────────────────────────────────────────────────
 # 使用代理时填写以下字段；留空则回退到环境变量
 # （ANTHROPIC_BASE_URL / ANTHROPIC_API_KEY）及 SDK 默认超时。
-DEFAULT_BASE_URL = 'https://app-hk.ppapi.ai/'
-DEFAULT_API_KEY = ''
+DEFAULT_BASE_URL = 
+DEFAULT_API_KEY = 
 DEFAULT_TIMEOUT = 1200
 # 部分代理使用 OpenAI 风格的 'Authorization: Bearer <key>' 而非
 # Anthropic 默认的 'x-api-key' 头。若默认认证返回 401，请设为 True。
