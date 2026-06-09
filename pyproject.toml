@@ -15,6 +15,7 @@ dependencies = [
     "onnxruntime<1.20",
     "pillow>=12.2.0",
     "pymupdf>=1.27.2.3",
+    "pyzbar>=0.1.9",
     "rapidocr-onnxruntime>=1.4.4",
     "scikit-image>=0.25.2",
     "torch>=2.11.0",
@@ -26,10 +27,8 @@ dependencies = [
 ocr = ["paddleocr>=2.0"]
 
 [project.scripts]
-book-rename = "book_check.step1_rename:main"
-book-rename-llm = "book_check.step1_rename_llm:main"
-book-clean = "book_check.step2_clean:main"
-book-fix = "book_check.step3_fix:main"
+book-rename-llm = "book_check.rename_llm:main"
+book-fix = "book_check.fix_color:main"
 
 [build-system]
 requires = ["uv_build>=0.11.6,<0.12.0"]

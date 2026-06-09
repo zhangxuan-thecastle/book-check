@@ -2,17 +2,26 @@
 
 import glob
 import os
+import re
+import subprocess
 import concurrent.futures
 import multiprocessing
+import tempfile
 from pathlib import Path
 
 import cv2
+import click
 import fitz
 import numpy as np
 
 
 OUTPUT_DPI = 300
 JPEG_QUALITY = 95
+OSD_DPI = 200      # 方向检测用的渲染 DPI，低于输出 DPI 以节省时间
+OSD_WORKERS = 4    # 并行 OSD 线程数；与文件级并发（fix_only.py）叠加，不宜过大
+# tesseract OSD 在密排汉字页上会误报 180°（把汉字识别为倒置日文，置信度反而偏高）。
+# 实测：真正倒置页 ori_conf≈0.22，误报页 ori_conf≥0.64，阈值 0.5 可精确区分。
+OSD_CONF_THRESHOLD = 0.5
 
 # remove_black_borders
 BLACK_THRESHOLD = 40
@@ -160,27 +169,109 @@ def linear_stretch(
     return out
 
 
+# ── orientation detection ─────────────────────────────────────────────────────
+
+def _osd_gray_is_180(gray: np.ndarray, dpi: int = OSD_DPI) -> bool:
+    """核心 OSD：接受灰度或彩色图，判断是否需要 180° 翻转。
+
+    只修正 180°（真正的倒置扫描），跳过 90°/270°（横排表格等有意横放的内容）。
+    tesseract 不可用时返回 False。
+    """
+    if gray.ndim == 3:
+        gray = cv2.cvtColor(gray, cv2.COLOR_BGR2GRAY)
+    with tempfile.NamedTemporaryFile(suffix='.png', delete=False) as f:
+        tmpname = f.name
+    try:
+        cv2.imwrite(tmpname, gray)
+        r = subprocess.run(
+            ['tesseract', tmpname, '-', '--oem', '0', '--psm', '0',
+             '-l', 'osd', '--dpi', str(dpi)],
+            capture_output=True, text=True, timeout=30,
+        )
+        m = re.search(r'Rotate:\s*(\d+)', r.stdout + r.stderr)
+        if m is None or int(m.group(1)) != 180:
+            return False
+        # 密排汉字被误识别为倒置日文时置信度偏高；真倒置页因文字少置信度极低。
+        # 只有置信度低于阈值时才判定为真正倒置（避免误报）。
+        m_conf = re.search(r'Orientation confidence:\s*([\d.]+)', r.stdout + r.stderr)
+        conf = float(m_conf.group(1)) if m_conf else 0.0
+        return conf < OSD_CONF_THRESHOLD
+    except Exception:
+        return False
+    finally:
+        try:
+            os.unlink(tmpname)
+        except OSError:
+            pass
+
+
+def _detect_upside_down(page: fitz.Page, dpi: int = OSD_DPI) -> bool:
+    """单页 OSD 检测（串行调用场景）。"""
+    pix = page.get_pixmap(dpi=dpi, alpha=False)
+    img = np.frombuffer(pix.samples, dtype=np.uint8).reshape(pix.h, pix.w, pix.n)
+    gray = cv2.cvtColor(img, cv2.COLOR_RGB2GRAY) if pix.n == 3 else img
+    return _osd_gray_is_180(gray, dpi)
+
+
+def _scan_page_orientation(pdf_path: str, page_idx: int, dpi: int = OSD_DPI) -> bool:
+    """线程安全版 OSD：自己打开独立文档句柄，供并行预扫描使用。"""
+    try:
+        doc = fitz.open(pdf_path)
+        page = doc.load_page(page_idx)
+        pix = page.get_pixmap(dpi=dpi, alpha=False)
+        img = np.frombuffer(pix.samples, dtype=np.uint8).reshape(pix.h, pix.w, pix.n)
+        gray = cv2.cvtColor(img, cv2.COLOR_RGB2GRAY) if pix.n == 3 else img
+        doc.close()
+        return _osd_gray_is_180(gray, dpi)
+    except Exception:
+        return False
+
+
 # ── black border removal ──────────────────────────────────────────────────────
 
-def _edge_strip_dark_ratio(
-    dark_vec: np.ndarray,
+def _line_border_flags(
+    mask: np.ndarray,
+    min_dark_ratio: float,
+    min_edge_ratio: float,
     strips: tuple = (0.05, 0.10, 0.20),
-) -> float:
-    """多档边缘条带（左/右、顶/底）暗像素密度的最大值。
+) -> np.ndarray:
+    """向量化判定每一行是否为"黑边行"，返回长度 = mask.shape[0] 的布尔向量。
 
-    用多个宽度（5%/10%/20%）兼容三类残留：
-      - 5%：抓 linear_stretch 后仍残留的窄梯度条
-      - 10%：抓中等宽度黑边
-      - 20%：抓宽黑边
+    一行被判为边框行，当：
+      - 整行暗像素比例 ≥ min_dark_ratio（整条黑边线），或
+      - 该行左/右多档边缘条带（5%/10%/20%）暗度 ≥ min_edge_ratio（窄/梯度黑边）。
+
+    判定"列"时传入 mask.T 即可——此时每一"行"是原图的一列，
+    边缘条带自然变成该列的顶/底两端。
+
+    注意：mask 的宽度方向应只覆盖**有效内容区**（已剔除垂直侧边黑条），
+    否则贯穿整高的侧边黑条会让每一行的边缘条带都偏高，把白边误判成黑边。
     """
-    n = len(dark_vec)
-    if n == 0:
-        return 0.0
-    best = 0.0
+    h, width = mask.shape
+    if width == 0:
+        return np.zeros(h, dtype=bool)
+    dark_ratio = mask.mean(axis=1)
+    es = np.zeros(h, dtype=np.float32)
     for s in strips:
-        k = max(1, int(n * s))
-        best = max(best, float(dark_vec[:k].mean()), float(dark_vec[-k:].mean()))
-    return best
+        k = max(1, int(width * s))
+        es = np.maximum(es, mask[:, :k].mean(axis=1))
+        es = np.maximum(es, mask[:, -k:].mean(axis=1))
+    return (dark_ratio >= min_dark_ratio) | (es >= min_edge_ratio)
+
+
+def _scan_flags(flags: np.ndarray, max_steps: int, max_gap: int) -> int:
+    """从 flags[0]（边缘）向内扫描连续黑边，容忍最多 max_gap 个间断。"""
+    border = 0
+    gap = 0
+    for k in range(min(len(flags), max_steps)):
+        if flags[k]:
+            border = k + 1
+            gap = 0
+        else:
+            gap += 1
+            if gap > max_gap:
+                break
+    return border
 
 
 def remove_black_borders(
@@ -201,39 +292,44 @@ def remove_black_borders(
         return image
     dark_mask = gray <= black_threshold
 
-    row_dark_ratio = dark_mask.mean(axis=1)
-    col_dark_ratio = dark_mask.mean(axis=0)
-
     max_v = int(h * max_border_ratio)
     max_h = int(w * max_border_ratio)
 
-    def _is_border_row(i: int) -> bool:
-        if row_dark_ratio[i] >= min_dark_ratio:
-            return True
-        return _edge_strip_dark_ratio(dark_mask[i]) >= min_edge_ratio
+    def _row_border(cols_lo: int, cols_hi: int) -> tuple[int, int]:
+        """在列范围 [cols_lo, cols_hi) 内扫描顶/底黑边，返回 (top, bottom)。"""
+        top_band = dark_mask[:max_v, cols_lo:cols_hi]
+        bot_band = dark_mask[h - max_v:, cols_lo:cols_hi][::-1]
+        top = _scan_flags(
+            _line_border_flags(top_band, min_dark_ratio, min_edge_ratio),
+            max_v, max_gap)
+        bottom = h - _scan_flags(
+            _line_border_flags(bot_band, min_dark_ratio, min_edge_ratio),
+            max_v, max_gap)
+        return top, bottom
 
-    def _is_border_col(j: int) -> bool:
-        if col_dark_ratio[j] >= min_dark_ratio:
-            return True
-        return _edge_strip_dark_ratio(dark_mask[:, j]) >= min_edge_ratio
+    def _col_border(rows_lo: int, rows_hi: int) -> tuple[int, int]:
+        """在行范围 [rows_lo, rows_hi) 内扫描左/右黑边，返回 (left, right)。"""
+        left_band = dark_mask[rows_lo:rows_hi, :max_h].T
+        right_band = dark_mask[rows_lo:rows_hi, w - max_h:].T[::-1]
+        left = _scan_flags(
+            _line_border_flags(left_band, min_dark_ratio, min_edge_ratio),
+            max_h, max_gap)
+        right = w - _scan_flags(
+            _line_border_flags(right_band, min_dark_ratio, min_edge_ratio),
+            max_h, max_gap)
+        return left, right
 
-    def _scan_border(is_border_fn, length, max_steps):
-        border = 0
-        gap = 0
-        for k in range(max_steps):
-            if is_border_fn(k):
-                border = k + 1
-                gap = 0
-            else:
-                gap += 1
-                if gap > max_gap:
-                    break
-        return border
+    # 第一遍：在整张图上独立估出四边的粗略范围。
+    top0, bottom0 = _row_border(0, w)
+    left0, right0 = _col_border(0, h)
+    if top0 >= bottom0 or left0 >= right0:
+        return image
 
-    top = _scan_border(_is_border_row, h, max_v)
-    bottom = h - _scan_border(lambda k: _is_border_row(h - 1 - k), h, max_v)
-    left = _scan_border(_is_border_col, w, max_h)
-    right = w - _scan_border(lambda k: _is_border_col(w - 1 - k), w, max_h)
+    # 第二遍：判定顶/底时只在已剔除左右黑条的列范围内统计，判定左/右时只在
+    # 已剔除上下黑条的行范围内统计——消除垂直/水平侧边黑条对垂直方向裁切的
+    # 串扰（否则贯穿整高的侧边黑条会把页顶/页底白边误判成黑边裁掉）。
+    top, bottom = _row_border(left0, right0)
+    left, right = _col_border(top0, bottom0)
 
     if top >= bottom or left >= right:
         return image
@@ -254,34 +350,51 @@ def process_pdf(input_pdf_path: str, output_pdf_path: str, dpi: int = OUTPUT_DPI
     pdf_out = fitz.open()
     zoom = dpi / 72.0
     mat = fitz.Matrix(zoom, zoom)
+    n_pages = len(pdf_in)
 
-    for page_num in range(len(pdf_in)):
-        page = pdf_in.load_page(page_num)
-        pix = page.get_pixmap(matrix=mat, alpha=False)
-        img_array = np.frombuffer(pix.samples, dtype=np.uint8).reshape(pix.h, pix.w, pix.n)
+    # 并行预扫描所有页的方向：OSD 任务在后台线程池中运行，
+    # 主循环处理当前页时，下几页的 OSD 已在并行执行，基本消除等待。
+    with concurrent.futures.ThreadPoolExecutor(max_workers=OSD_WORKERS) as osd_pool:
+        osd_futures = [
+            osd_pool.submit(_scan_page_orientation, input_pdf_path, i)
+            for i in range(n_pages)
+        ]
 
-        if pix.n == 3:
-            img_bgr = cv2.cvtColor(img_array, cv2.COLOR_RGB2BGR)
-        else:
-            img_bgr = cv2.cvtColor(img_array, cv2.COLOR_GRAY2BGR)
+        for page_num in range(n_pages):
+            upside_down = osd_futures[page_num].result()  # 通常已完成，无需等待
+            if upside_down:
+                print(f"  ↺ 第 {page_num + 1} 页检测为倒置，自动翻转 180°")
 
-        h, w = img_bgr.shape[:2]
-        if w > h:
-            img_bgr = cv2.rotate(img_bgr, cv2.ROTATE_90_COUNTERCLOCKWISE)
+            page = pdf_in.load_page(page_num)
+            pix = page.get_pixmap(matrix=mat, alpha=False)
+            img_array = np.frombuffer(pix.samples, dtype=np.uint8).reshape(pix.h, pix.w, pix.n)
 
-        processed_img = remove_black_borders(img_bgr)
-        processed_img = linear_stretch(processed_img)
+            if pix.n == 3:
+                img_bgr = cv2.cvtColor(img_array, cv2.COLOR_RGB2BGR)
+            else:
+                img_bgr = cv2.cvtColor(img_array, cv2.COLOR_GRAY2BGR)
 
-        encode_param = [int(cv2.IMWRITE_JPEG_QUALITY), JPEG_QUALITY]
-        _, img_encoded = cv2.imencode('.jpg', processed_img, encode_param)
-        img_bytes = img_encoded.tobytes()
+            h, w = img_bgr.shape[:2]
+            if w > h:
+                img_bgr = cv2.rotate(img_bgr, cv2.ROTATE_90_COUNTERCLOCKWISE)
 
-        h_out, w_out = processed_img.shape[:2]
-        page_w = w_out / zoom
-        page_h = h_out / zoom
+            if upside_down:
+                img_bgr = cv2.rotate(img_bgr, cv2.ROTATE_180)
 
-        new_page = pdf_out.new_page(width=page_w, height=page_h)
-        new_page.insert_image(fitz.Rect(0, 0, page_w, page_h), stream=img_bytes)
+            processed_img = remove_black_borders(img_bgr)
+            processed_img = linear_stretch(processed_img)
+
+            h_out, w_out = processed_img.shape[:2]
+            page_w = w_out / zoom
+            page_h = h_out / zoom
+
+            # 用 Pixmap 插入，避免 PyMuPDF 自动附加 ICC profile 导致部分查看器显示全白
+            img_rgb = cv2.cvtColor(processed_img, cv2.COLOR_BGR2RGB)
+            pix_out = fitz.Pixmap(fitz.csRGB, w_out, h_out, img_rgb.tobytes(), False)
+            img_bytes = pix_out.tobytes('jpg', jpg_quality=JPEG_QUALITY)
+
+            new_page = pdf_out.new_page(width=page_w, height=page_h)
+            new_page.insert_image(fitz.Rect(0, 0, page_w, page_h), stream=img_bytes)
 
     pdf_out.save(output_pdf_path)
     pdf_out.close()
@@ -341,8 +454,21 @@ def batch_process_folder_concurrent(input_folder: str, output_folder: str,
     print("\n🎉 所有批量任务处理完毕！")
 
 
-if __name__ == "__main__":
-    INPUT_DIR = "./data/raw-new"
-    OUTPUT_DIR = "./data/enhanced-300dpi"
+@click.command("book-fix")
+@click.argument("input_dir", type=click.Path(exists=True, file_okay=False))
+@click.argument("output_dir", type=click.Path(file_okay=False))
+@click.option("--workers", "-w", default=None, type=int,
+              help="并发进程数（默认 CPU 核数 - 1）")
+@click.option("--dpi", default=OUTPUT_DPI, show_default=True, help="输出 DPI")
+def main(input_dir: str, output_dir: str, workers: int, dpi: int) -> None:
+    """裁黑边 + 边缘清洗 + 色彩校正（本地目录批量）。
 
-    batch_process_folder_concurrent(INPUT_DIR, OUTPUT_DIR, dpi=OUTPUT_DPI)
+    \b
+    INPUT_DIR    已按 ISBN 命名的 PDF 所在目录
+    OUTPUT_DIR   处理结果输出目录
+    """
+    batch_process_folder_concurrent(input_dir, output_dir, dpi=dpi, max_workers=workers)
+
+
+if __name__ == "__main__":
+    main()

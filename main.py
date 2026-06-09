@@ -52,7 +52,7 @@ def _run_stage(label: str, fn, pdfs: list[Path], out_dir: Path,
 @click.option('--keep-intermediate', is_flag=True,
               help='Keep intermediate stage outputs in <output_dir>/_stages')
 @click.option('--dpi', default=OUTPUT_DPI, show_default=True,
-              help='Output DPI for Step 3')
+              help='Output DPI for Step 2')
 @click.option('--verbose', '-v', is_flag=True)
 def main(input_dir: Path, output_dir: Path, workers: int,
          keep_intermediate: bool, dpi: int, verbose: bool) -> None:
@@ -120,11 +120,11 @@ def main(input_dir: Path, output_dir: Path, workers: int,
             logger.error("No PDFs to continue with after Step 1")
             return
 
-        # ── Step 3 ──
-        logger.info(f"─── Step 3: crop borders + edge-wash + recolor ───")
+        # ── Step 2 ──
+        logger.info(f"─── Step 2: crop borders + edge-wash + recolor ───")
         ok3, failed3 = _run_stage('3', step2_process_one, stage1_pdfs, output_dir,
                                    workers, dpi=dpi)
-        logger.info(f"Step 3 done: {ok3} OK, {len(failed3)} failed")
+        logger.info(f"Step 2 done: {ok3} OK, {len(failed3)} failed")
         if failed3:
             (output_dir / 'failed_fix.log').write_text('\n'.join(sorted(failed3)))
 
